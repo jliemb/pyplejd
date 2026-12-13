@@ -28,6 +28,7 @@ class MeshDevice:
     last_seen: datetime = None
     rssi: int = None  # Highest RSSI ever seen (shown in the RSSI sensor)
     last_rssi: int = None  # RSSI of the latest advertisement
+    last_failed: datetime = None  # Last failed attempt to use it as gateway
     bleDevice: BLEDevice = None
     is_gateway: bool = False
 
@@ -55,6 +56,9 @@ class PlejdMesh:
     MAX_CONNECT_CANDIDATES = 3
     # Nodes not heard from within this window are probably out of range.
     CANDIDATE_MAX_AGE = timedelta(minutes=10)
+    # Nodes that failed within this window go to the back of the queue, so
+    # consecutive cycles try different nodes instead of the same three.
+    FAILURE_PENALTY = timedelta(minutes=15)
 
     def __init__(self, manager):
         self.manager = manager
@@ -121,6 +125,12 @@ class PlejdMesh:
         else:
             ranked = sorted(others, key=lambda n: n.last_seen, reverse=True)
 
+        def failed_recently(n):
+            return bool(n.last_failed and now - n.last_failed <= self.FAILURE_PENALTY)
+
+        # Stable sort: keeps the RSSI order within each group
+        ranked.sort(key=failed_recently)
+
         return (preferred + ranked)[: self.MAX_CONNECT_CANDIDATES]
 
     async def connect(self):
@@ -161,6 +171,7 @@ class PlejdMesh:
                 )
 
                 if not await self._authenticate(client):
+                    node.last_failed = datetime.now()
                     await client.disconnect()
                     continue
 
@@ -200,6 +211,7 @@ class PlejdMesh:
                 break
 
             except (BleakError, asyncio.TimeoutError) as e:
+                node.last_failed = datetime.now()
                 _CONNECTION_LOG.warning(
                     "Failed to connect to %s: %s", node.BLEaddress, str(e)
                 )

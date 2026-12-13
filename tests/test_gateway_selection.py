@@ -43,7 +43,7 @@ class FakeManager:
         self.connected_states.append(connected)
 
 
-NOW = datetime(2026, 12, 13, 18, 0, 0)
+NOW = datetime.now()
 
 
 def make_mesh(*nodes):
@@ -105,6 +105,37 @@ def test_candidates_are_capped_per_cycle():
     assert addresses(mesh._connect_candidates(now=NOW)) == ["N0", "N1", "N2"]
 
 
+def test_recently_failed_nodes_are_ranked_last():
+    # Strong signal but keeps failing: give the others a chance next cycle.
+    a = seen(Node("AA"), -50)
+    b = seen(Node("BB"), -60)
+    c = seen(Node("CC"), -70)
+    a.last_failed = NOW - timedelta(minutes=1)
+    mesh = make_mesh(a, b, c)
+
+    assert addresses(mesh._connect_candidates(now=NOW)) == ["BB", "CC", "AA"]
+
+
+def test_old_failures_are_forgotten():
+    a = seen(Node("AA"), -50)
+    b = seen(Node("BB"), -60)
+    a.last_failed = NOW - timedelta(hours=1)
+    mesh = make_mesh(a, b)
+
+    assert addresses(mesh._connect_candidates(now=NOW)) == ["AA", "BB"]
+
+
+def test_preferred_gateway_stays_first_after_a_failure():
+    # Transient errors (e.g. GATT 133) are common on a good gateway.
+    gw = seen(Node("GW"), -80)
+    other = seen(Node("OT"), -50)
+    gw.last_failed = NOW - timedelta(minutes=1)
+    mesh = make_mesh(gw, other)
+    mesh.preferred_gateway = "GW"
+
+    assert addresses(mesh._connect_candidates(now=NOW)) == ["GW", "OT"]
+
+
 def test_unconnectable_and_never_seen_nodes_are_excluded():
     blocked = seen(Node("BL", connectable=False), -40)
     never = Node("NV")
@@ -161,6 +192,42 @@ async def test_failed_cycle_stops_after_capped_attempts(monkeypatch):
 
     assert not await mesh.connect()
     assert attempts == ["N0", "N1", "N2"]
+
+
+async def test_consecutive_failed_cycles_try_different_nodes(monkeypatch):
+    nodes = [seen(Node(f"N{i}"), -50 - i) for i in range(6)]
+    mesh = make_mesh(*nodes)
+    attempts = []
+
+    async def fake_establish(client_cls, device, *args, **kwargs):
+        attempts.append(device.address)
+        raise BleakError("timeout")
+
+    monkeypatch.setattr(ble, "establish_connection", fake_establish)
+
+    assert not await mesh.connect()
+    assert not await mesh.connect()
+    assert attempts == ["N0", "N1", "N2", "N3", "N4", "N5"]
+
+
+async def test_failed_authentication_counts_as_failure(monkeypatch):
+    nodes = [seen(Node(f"N{i}"), -50 - i) for i in range(6)]
+    mesh = make_mesh(*nodes)
+    attempts = []
+
+    async def fake_establish(client_cls, device, *args, **kwargs):
+        attempts.append(device.address)
+        return FakeClient()
+
+    async def fake_auth(client):
+        return False
+
+    monkeypatch.setattr(ble, "establish_connection", fake_establish)
+    monkeypatch.setattr(mesh, "_authenticate", fake_auth)
+
+    assert not await mesh.connect()
+    assert not await mesh.connect()
+    assert attempts == ["N0", "N1", "N2", "N3", "N4", "N5"]
 
 
 async def test_ping_does_not_queue_behind_running_connect(monkeypatch):
