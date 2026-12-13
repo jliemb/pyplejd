@@ -26,7 +26,8 @@ class MeshDevice:
     BLEaddress: str
     connectable: bool
     last_seen: datetime = None
-    rssi: int = None
+    rssi: int = None  # Highest RSSI ever seen (shown in the RSSI sensor)
+    last_rssi: int = None  # RSSI of the latest advertisement
     bleDevice: BLEDevice = None
     is_gateway: bool = False
 
@@ -35,6 +36,7 @@ class MeshDevice:
         first_seen = self.rssi is None
         self.bleDevice = bleDevice
         self.last_seen = datetime.now()
+        self.last_rssi = rssi
         self.rssi = rssi if first_seen else max(self.rssi, rssi)
         return not first_seen
 
@@ -47,12 +49,22 @@ def normalize_address(addr: str) -> str:
 
 
 class PlejdMesh:
+    # Each failed connection attempt can take 20-90 s, so trying every node
+    # in the mesh made a single reconnect cycle take ~45 minutes. Only try
+    # the best few candidates per cycle; the next ping retries soon anyway.
+    MAX_CONNECT_CANDIDATES = 3
+    # Nodes not heard from within this window are probably out of range.
+    CANDIDATE_MAX_AGE = timedelta(minutes=10)
+
     def __init__(self, manager):
         self.manager = manager
         self._mesh_devices: dict[str, MeshDevice] = {}
         self._gateway_node = None
         self._crypto_key: bytearray = None
         self._client: BleakClient = None
+        # BLE address of the last node we successfully used as gateway.
+        # Plejd devices don't move, so it is the best first guess.
+        self.preferred_gateway: str = None
 
         self._ble_lock = asyncio.Lock()
 
@@ -85,6 +97,32 @@ class PlejdMesh:
         self._client = None
         self.manager.connect_callback(False)
 
+    def _connect_candidates(self, now: datetime = None) -> list[MeshDevice]:
+        """Nodes to try as gateway, best first, capped per cycle.
+
+        The previous gateway always goes first: a connected node stops
+        advertising, so it would otherwise look stale. The rest are nodes
+        heard recently, ranked by their latest RSSI. If none were heard
+        recently, fall back to the most recently heard ones.
+        """
+        now = now or datetime.now()
+        seen = [
+            n
+            for n in self._mesh_devices.values()
+            if n.connectable and n.bleDevice is not None and n.last_seen
+        ]
+
+        preferred = [n for n in seen if n.BLEaddress == self.preferred_gateway]
+        others = [n for n in seen if n.BLEaddress != self.preferred_gateway]
+
+        fresh = [n for n in others if now - n.last_seen <= self.CANDIDATE_MAX_AGE]
+        if fresh:
+            ranked = sorted(fresh, key=lambda n: n.last_rssi, reverse=True)
+        else:
+            ranked = sorted(others, key=lambda n: n.last_seen, reverse=True)
+
+        return (preferred + ranked)[: self.MAX_CONNECT_CANDIDATES]
+
     async def connect(self):
         if self.connected:
             return True
@@ -99,31 +137,21 @@ class PlejdMesh:
                 self._gateway_node = None
             self.manager.connect_callback(False)
 
-        # Try to connect to nodes in order of decreasing RSSI
-        filtered_nodes = filter(
-            lambda n: n.connectable and n.rssi is not None,
-            self._mesh_devices.values(),
-        )
-        sorted_nodes = sorted(filtered_nodes, key=lambda n: n.rssi, reverse=True)
-
-        # _CONNECTION_LOG.debug(f"Expected nodes: {self._expected_nodes}")
-        # _CONNECTION_LOG.debug(f"Connectable expected nodes: {self._connectable_nodes}")
-
-        # _CONNECTION_LOG.debug(f"Seen nodes: {self._seen_nodes}")
-        # _CONNECTION_LOG.debug(f"Connectable, seen nodes: {filtered_nodes}")
-        # _CONNECTION_LOG.debug(f"Sorted by signal strength: {sorted_nodes}")
-
-        if not sorted_nodes:
-            # _CONNECTION_LOG.debug(
-            #     "Failed to connect to plejd mesh - No valid devices: %s (%s)",
-            #     self._seen_nodes,
-            #     self._connectable_nodes,
-            # )
+        candidates = self._connect_candidates()
+        if not candidates:
             return False
+        _CONNECTION_LOG.debug(
+            "Connection candidates: %s",
+            [(n.BLEaddress, n.last_rssi) for n in candidates],
+        )
         client = None
-        for node in sorted_nodes:
+        for node in candidates:
             try:
-                _CONNECTION_LOG.debug("Attempting to connect to %s", node)
+                _CONNECTION_LOG.debug(
+                    "Attempting to connect to %s (rssi %s)",
+                    node.BLEaddress,
+                    node.last_rssi,
+                )
                 client = await establish_connection(
                     BleakClientWithServiceCache,
                     node.bleDevice,
@@ -166,16 +194,20 @@ class PlejdMesh:
                     )
 
                 self._gateway_node = node
+                self.preferred_gateway = node.BLEaddress
                 node.is_gateway = True
                 self._gateway_node.update()
                 break
 
             except (BleakError, asyncio.TimeoutError) as e:
-                _CONNECTION_LOG.warning("Failed to connect to %s: %s", node, str(e))
+                _CONNECTION_LOG.warning(
+                    "Failed to connect to %s: %s", node.BLEaddress, str(e)
+                )
 
         else:
             _CONNECTION_LOG.warning(
-                "Failed to connect to plejd mesh - %s", sorted_nodes
+                "Failed to connect to plejd mesh - tried %s",
+                [n.BLEaddress for n in candidates],
             )
             return False
 
@@ -216,6 +248,10 @@ class PlejdMesh:
         await self.write(LastData(command=LastData.CMD_EVENT_PREPARE).hex)
 
     async def ping(self):
+        # Pings are triggered by a timer and by BLE advertisements. If a
+        # connect or write is already running, don't queue up behind it.
+        if self._ble_lock.locked():
+            return self.connected
         retval = False
         async with self._ble_lock:
             if not await self.connect():
