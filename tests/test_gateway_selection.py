@@ -245,3 +245,34 @@ async def test_ping_does_not_queue_behind_running_connect(monkeypatch):
 
     assert result is False
     assert calls == []
+
+
+class CountingNode(Node):
+    def __init__(self, address):
+        super().__init__(address)
+        self.updates = 0
+
+    def update(self):
+        self.updates += 1
+
+
+def test_refresh_marks_node_as_heard_without_notifying_listeners():
+    # Refreshing every node on every ping must not write new sensor states.
+    node = CountingNode("AABBCCDDEEFF")
+    mesh = make_mesh(node)
+
+    mesh.refresh_device(FakeBLEDevice("AA:BB:CC:DD:EE:FF"), -70)
+
+    assert node.last_rssi == -70
+    assert node.bleDevice is not None
+    assert node.last_seen is not None
+    assert node.updates == 0
+    assert addresses(mesh._connect_candidates()) == ["AABBCCDDEEFF"]
+
+
+def test_refresh_ignores_unknown_devices():
+    mesh = make_mesh(Node("AABBCCDDEEFF"))
+
+    mesh.refresh_device(FakeBLEDevice("11:22:33:44:55:66"), -40)
+
+    assert mesh._connect_candidates() == []

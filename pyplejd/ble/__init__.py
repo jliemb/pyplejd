@@ -41,6 +41,13 @@ class MeshDevice:
         self.rssi = rssi if first_seen else max(self.rssi, rssi)
         return not first_seen
 
+    def heard(self, rssi, bleDevice: BLEDevice):
+        # Like see(), but only for gateway selection: no listeners are
+        # notified, so it is cheap to call for every node on every ping.
+        self.bleDevice = bleDevice
+        self.last_seen = datetime.now()
+        self.last_rssi = rssi
+
     def update():
         pass
 
@@ -85,6 +92,11 @@ class PlejdMesh:
         if hw := self._mesh_devices.get(addr):
             return hw.see(rssi, node)
         return False
+
+    def refresh_device(self, node: BLEDevice, rssi: int):
+        """Mark a node as currently reachable, without notifying listeners."""
+        if hw := self._mesh_devices.get(normalize_address(node.address)):
+            hw.heard(rssi, node)
 
     def set_key(self, key: str):
         self._crypto_key = key

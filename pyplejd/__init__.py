@@ -131,6 +131,9 @@ class PlejdManager:
     def add_mesh_device(self, device, rssi) -> bool:
         return self.mesh.see_device(device, rssi)
 
+    def refresh_mesh_device(self, device, rssi):
+        self.mesh.refresh_device(device, rssi)
+
     async def close_stale(self, device):
         await close_stale_connections(device)
 
